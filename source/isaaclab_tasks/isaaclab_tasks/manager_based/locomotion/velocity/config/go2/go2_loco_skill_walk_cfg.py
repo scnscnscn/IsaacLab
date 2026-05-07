@@ -283,7 +283,6 @@ class ObservationsCfg:
 
     mapScans: MapScans = MapScans()
 
-
     @configclass
     class Privileged(ObsGroup):
         # Trot 步态相位 Mask

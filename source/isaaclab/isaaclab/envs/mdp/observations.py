@@ -11,6 +11,8 @@ the observation introduced by the function.
 
 from __future__ import annotations
 
+import importlib.util
+from pathlib import Path
 import torch
 from typing import TYPE_CHECKING
 
@@ -576,6 +578,114 @@ def height_scan_3d(env: ManagerBasedEnv, sensor_cfg: SceneEntityCfg, offset: flo
     # print("height scan 3d:", height_3d)
 
     return height_3d
+
+
+_MINKOWSKI_SCAN_CACHE: dict[str, tuple[object, object, torch.nn.Module, torch.nn.Module]] = {}
+
+
+def _load_minkowski_scan_models(device: torch.device) -> tuple[object, object, torch.nn.Module, torch.nn.Module]:
+    cache_key = str(device)
+    cached = _MINKOWSKI_SCAN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    def _load_module(module_name: str, file_path: Path) -> object:
+        spec = importlib.util.spec_from_file_location(module_name, file_path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Unable to load module from {file_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    model_root = Path("/workspace/Models")
+    completion_module = _load_module(
+        "isaaclab_lidar_completion_x64_v2",
+        model_root / "lidar_completion_x64_v2" / "lidar_sparse_completion_x64.py",
+    )
+    sampler_module = _load_module(
+        "isaaclab_heightmap_sampler_x64",
+        model_root / "heightmap_sampler_v0" / "lidar_heightmap_sampling_x64.py",
+    )
+
+    completion_net = completion_module.LidarCompletionNet(
+        resolution=64,
+        activeF=0.35,
+        encoder_channels=[16, 32, 64, 128, 256, 512],
+        decoder_channels=[16, 32, 64, 128, 256, 512],
+    ).to(device)
+    completion_checkpoint = torch.load(model_root / "lidar_completion_x64_v2" / "export" / "model.pth", map_location=device)
+    completion_net.load_state_dict(completion_checkpoint["state_dict"])
+    completion_net.eval()
+
+    sampler_net = sampler_module.HeightMapSampler(
+        k=8,
+        hidden_dim=512,
+        grid_res=2.0,
+        grid_size=(32.0, 20.0),
+        num_bins=32,
+    ).to(device)
+    sampler_checkpoint = torch.load(model_root / "heightmap_sampler_v0" / "sampler_2000.pth", map_location=device)
+    sampler_state = sampler_checkpoint.get("sampler_state_dict", sampler_checkpoint.get("state_dict", sampler_checkpoint))
+    sampler_net.load_state_dict(sampler_state)
+    sampler_net.eval()
+
+    cached = (completion_module, sampler_module, completion_net, sampler_net)
+    _MINKOWSKI_SCAN_CACHE[cache_key] = cached
+    return cached
+
+
+def height_scan_minkowski(env: ManagerBasedEnv, sensor_cfg: SceneEntityCfg, offset: float = 0.0) -> torch.Tensor:
+    """Ray-caster scan processed by the pretrained completion and sampling networks.
+
+    The returned tensor keeps the original flattened scan shape so it can replace
+    the legacy map scan observation used by the existing PPO / distillation checkpoints.
+    """
+    scan_3d = height_scan_3d(env, sensor_cfg, offset).view(env.num_envs, -1, 3)
+    coord_scale = 64.0 / 3.2
+    scan_3d = scan_3d * coord_scale
+
+    completion_module, _, completion_net, sampler_net = _load_minkowski_scan_models(env.device)
+    center_xy = torch.zeros(2, device=env.device, dtype=scan_3d.dtype)
+    default_grid_xy, _, _ = sampler_net.generate_grid(center_xy, env.device, yaw=0.0)
+    default_scan = torch.zeros(default_grid_xy.shape[0], device=env.device, dtype=scan_3d.dtype)
+
+    outputs = []
+    with torch.inference_mode():
+        for env_points in scan_3d:
+            finite_mask = torch.isfinite(env_points).all(dim=1)
+            env_points = env_points[finite_mask]
+            if env_points.numel() == 0:
+                outputs.append(default_scan)
+                continue
+
+            _, coords_float_list, coords_voxel_list, _ = completion_module.voxelization([env_points], 64)
+            input_feats_list = completion_module.compute_feats(
+                coords_float_list=coords_float_list,
+                coords_voxel_list=coords_voxel_list,
+                time_encoding=0.0,
+                prob=1.0,
+            )
+
+            batched_coords, batched_feats = completion_module.ME.utils.sparse_collate(
+                coords_voxel_list,
+                input_feats_list,
+                device=env.device,
+            )
+            sin_fused = completion_module.ME.SparseTensor(
+                features=batched_feats,
+                coordinates=batched_coords,
+                device=env.device,
+            )
+
+            _, _, sout, _ = completion_net(sin_fused)
+            sout_coords_list, _ = sout.decomposed_coordinates_and_features
+            _, sout_coords_floats_list = completion_module.devoxelization(sout_coords_list, res=64)
+            rec_points = sout_coords_floats_list[0]
+
+            pred_h, _, _, _, _, _ = sampler_net(rec_points, center_xy, yaw=0.0)
+            outputs.append(pred_h / coord_scale)
+
+    return torch.stack(outputs, dim=0)
 
 
 def body_incoming_wrench(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
